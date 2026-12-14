@@ -1,0 +1,3 @@
+BEGIN;
+ALTER TABLE observation_evidence ADD COLUMN IF NOT EXISTS image_data BYTEA;
+COMMIT;

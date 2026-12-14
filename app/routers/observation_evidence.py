@@ -1,7 +1,7 @@
 import uuid
 
 from fastapi import APIRouter, Depends, File, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -95,6 +95,10 @@ def get_observation_evidence_file(
             evidence_id,
         )
     )
+
+    if evidence.image_data is not None:
+        return Response(content=evidence.image_data, media_type=evidence.content_type,
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     path = (
         observation_evidence_service

@@ -1,4 +1,7 @@
 import os
+import logging
+from io import BytesIO
+from PIL import Image, UnidentifiedImageError
 import uuid
 from pathlib import Path
 
@@ -42,10 +45,7 @@ BASE_DIR = Path(
     )
 ).resolve()
 
-BASE_DIR.mkdir(
-    parents=True,
-    exist_ok=True,
-)
+
 
 
 # =========================================================
@@ -200,104 +200,43 @@ async def upload_evidence(
         f"{uuid.uuid4()}{extension}"
     )
 
-    destination = (
-        BASE_DIR / stored_filename
-    )
-
-    total_size = 0
-
     try:
-
-        with destination.open(
-            "wb"
-        ) as output:
-
-            while True:
-
-                chunk = await file.read(
-                    1024 * 1024
-                )
-
-                if not chunk:
-                    break
-
-                total_size += len(chunk)
-
-                if total_size > MAX_FILE_SIZE:
-
-                    raise HTTPException(
-                        status_code=(
-                            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
-                        ),
-                        detail=(
-                            "Each evidence image "
-                            "must not exceed 10 MB."
-                        ),
-                    )
-
-                output.write(chunk)
+        image_data = await file.read(MAX_FILE_SIZE + 1)
+        if len(image_data) > MAX_FILE_SIZE:
+            raise HTTPException(status_code=413, detail="Each evidence image must not exceed 10 MB.")
+        try:
+            with Image.open(BytesIO(image_data)) as image:
+                formats = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+                if formats.get(image.format) != content_type or image.width * image.height > 25_000_000:
+                    raise ValueError("Invalid image format or dimensions")
+                image.verify()
+            with Image.open(BytesIO(image_data)) as image:
+                image.load()
+        except (ValueError, OSError, Image.DecompressionBombError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid image.") from exc
 
         evidence = ObservationEvidence(
             id=uuid.uuid4(),
             observation_id=observation.id,
             original_filename=filename[:255],
             stored_filename=stored_filename,
-            content_type=content_type[:100],
-            file_size=total_size,
+            content_type=content_type,
+            file_size=len(image_data),
             created_by=current_user.id,
+            image_data=image_data,
         )
-
         db.add(evidence)
-
         db.commit()
-
         db.refresh(evidence)
-
-        return _to_dict(
-            evidence
-        )
-
+        return _to_dict(evidence)
     except HTTPException:
-
         db.rollback()
-
-        if destination.exists():
-            destination.unlink()
-
         raise
-
     except Exception as exc:
-
         db.rollback()
-
-        if destination.exists():
-            try:
-                destination.unlink()
-            except OSError:
-                pass
-
-        # IMPORTANT:
-        # Print the REAL backend error.
-        print(
-            "========================================"
-        )
-        print(
-            "OBSERVATION EVIDENCE ERROR:"
-        )
-        print(
-            repr(exc)
-        )
-        print(
-            "========================================"
-        )
-
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to save evidence.",
-        )
-
+        logging.getLogger(__name__).exception("Unable to save evidence")
+        raise HTTPException(status_code=500, detail="Unable to save evidence.") from exc
     finally:
-
         await file.close()
 
 
@@ -473,21 +412,14 @@ def delete_evidence(
         observation
     )
 
-    path = (
-        BASE_DIR
-        / evidence.stored_filename
-    )
+    if evidence.image_data is None:
+        raise HTTPException(status_code=409, detail="Legacy evidence is read-only.")
 
-    db.delete(
-        evidence
-    )
-
+    db.delete(evidence)
     db.commit()
 
-    if path.exists():
 
-        try:
-            path.unlink()
-
-        except OSError:
-            pass
+def read_image_bytes(evidence: ObservationEvidence) -> bytes:
+    if evidence.image_data is not None:
+        return bytes(evidence.image_data)
+    return get_storage_path(evidence).read_bytes()

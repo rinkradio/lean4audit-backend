@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String
+from sqlalchemy import DateTime, ForeignKey, Integer, String, LargeBinary
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -12,8 +12,7 @@ class ObservationEvidence(Base):
     """
     Evidence/photo attached to an observation.
 
-    The actual file is stored on the application filesystem.
-    The database stores metadata and the generated storage filename.
+    Legacy files remain on disk; new files are stored in PostgreSQL.
     """
 
     __tablename__ = "observation_evidence"
@@ -65,6 +64,8 @@ class ObservationEvidence(Base):
         nullable=False,
         index=True,
     )
+
+    image_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
 
     observation = relationship(
         "Observation",

@@ -28,14 +28,16 @@ from reportlab.platypus import (
     TableStyle,
     PageBreak,
 )
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, undefer
+
+from app.utils.image_optimizer import optimize_image_for_report
 
 from app.models.audit import Audit, AuditStatus
 from app.models.user import User
 from app.models.observation import Observation
 from app.models.observation_evidence import ObservationEvidence
 from app.services.observation_evidence_service import (
-    get_storage_path,
+    read_image_bytes,
 )
 
 
@@ -65,6 +67,7 @@ def get_export_data(
     observation_type: str | None = None,
     observation_id: uuid.UUID | None = None,
     selected_observation_ids: list[uuid.UUID] | None = None,
+    include_image_data: bool = False,
 ):
     audit = (
         db.query(Audit)
@@ -173,6 +176,7 @@ def get_export_data(
 
         evidence_items = (
             db.query(ObservationEvidence)
+            .options(*([undefer(ObservationEvidence.image_data)] if include_image_data else []))
             .filter(
                 ObservationEvidence.observation_id.in_(
                     evidence_observation_ids
@@ -520,6 +524,7 @@ def build_excel_report(
         observation_type=observation_type,
         observation_id=observation_id,
         selected_observation_ids=selected_observation_ids,
+        include_image_data=True,
     )
     if not data:
         return None, None
@@ -532,6 +537,13 @@ def build_excel_report(
     responsible_person_by_id = (
         data.get("responsible_person_by_id", {})
     )
+
+    image_cache = {}
+
+    def report_image(evidence):
+        if evidence.id not in image_cache:
+            image_cache[evidence.id] = optimize_image_for_report(read_image_bytes(evidence))
+        return io.BytesIO(image_cache[evidence.id])
 
     workbook = Workbook()
 
@@ -1156,18 +1168,8 @@ def build_excel_report(
         max_width=120,
         max_height=72,
     ):
-        image_path = get_storage_path(evidence)
-
-        if not image_path:
-            return False
-
-        image_path = Path(image_path)
-
-        if not image_path.exists():
-            return False
-
         try:
-            image = ExcelImage(str(image_path))
+            image = ExcelImage(report_image(evidence))
 
             if not image.width or not image.height:
                 return False
@@ -1459,16 +1461,9 @@ def build_excel_report(
                 cell.alignment = wrap
                 cell.font = normal_font
 
-            image_path = get_storage_path(evidence)
-
-            if (
-                image_path
-                and Path(image_path).exists()
-            ):
+            if evidence:
                 try:
-                    image = ExcelImage(
-                        str(image_path)
-                    )
+                    image = ExcelImage(report_image(evidence))
 
                     if image.width and image.height:
                         ratio = min(
@@ -1664,6 +1659,7 @@ def build_pdf_report(
         audit_id,
         observation_type=observation_type,
         observation_id=observation_id,
+        include_image_data=True,
     )
 
     if not data:
@@ -2480,26 +2476,15 @@ def build_pdf_report(
                 image_rows = []
                 current_row = []
                 for evidence in evidence_items:
-                    image_path = get_storage_path(evidence)
-                    if not image_path or not Path(image_path).exists():
-                        continue
                     try:
-                        from io import BytesIO
-                        from PIL import Image as PILImage, ImageOps
-                        with PILImage.open(image_path) as source_image:
-                            source_image = ImageOps.exif_transpose(source_image)
+                        from PIL import Image as PILImage
+                        image_buffer = io.BytesIO(optimize_image_for_report(read_image_bytes(evidence)))
+                        with PILImage.open(image_buffer) as source_image:
                             source_width, source_height = source_image.size
-                            if source_width <= 0 or source_height <= 0:
-                                continue
-                            max_width = 48 * mm
-                            max_height = 38 * mm
-                            scale = min(max_width / source_width, max_height / source_height, 1.0)
-                            image_width = max(1, source_width * scale)
-                            image_height = max(1, source_height * scale)
-                            normalized = source_image.convert("RGBA")
-                            image_buffer = BytesIO()
-                            normalized.save(image_buffer, format="PNG", optimize=True)
-                            image_buffer.seek(0)
+                        image_buffer.seek(0)
+                        scale = min(48 * mm / source_width, 38 * mm / source_height, 1.0)
+                        image_width = max(1, source_width * scale)
+                        image_height = max(1, source_height * scale)
                         current_row.append([
                             PdfImage(image_buffer, width=image_width, height=image_height),
                             Spacer(1, 2),
