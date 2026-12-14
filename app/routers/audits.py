@@ -1,3 +1,4 @@
+
 import uuid
 from datetime import date
 
@@ -16,6 +17,7 @@ from app.services import audit_service
 from app.services.audit_export_service import (
     build_excel_report,
     build_pdf_report,
+    get_export_data,
 )
 from app.utils.deps import get_current_user
 
@@ -99,34 +101,64 @@ def list_audits(
 
 # =========================================================
 # EXCEL EXPORT
-# IMPORTANT:
-# Keep these routes BEFORE /{audit_id}
+# IMPORTANT: Keep export routes before /{audit_id}
 # =========================================================
 
-@router.get(
-    "/{audit_id}/export/excel",
-)
+@router.get("/{audit_id}/export/excel")
 def export_audit_excel(
     audit_id: uuid.UUID,
+    observation_type: str | None = Query(default=None),
+    observation_id: uuid.UUID | None = Query(default=None),
+    selected_observation_ids: list[uuid.UUID] | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # Verify that the current user can access this audit.
     audit_service.get_audit_for_user(
         db=db,
         current_user=current_user,
         audit_id=audit_id,
     )
 
+    if observation_type is not None:
+        observation_type = observation_type.upper()
+
+        if observation_type not in {"5S", "SAFETY", "GEMBA"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid observation type. Use 5S, SAFETY, or GEMBA.",
+            )
+
+    # Prevent conflicting filter combinations
+    if observation_id is not None and (
+        observation_type is not None
+        or selected_observation_ids is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose either one observation, selected observations, or an observation type.",
+        )
+
+    if (
+        observation_type is not None
+        and selected_observation_ids is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose either an observation type or selected observations.",
+        )
+
     output, filename = build_excel_report(
         db=db,
         audit_id=audit_id,
+        observation_type=observation_type,
+        observation_id=observation_id,
+        selected_observation_ids=selected_observation_ids,
     )
 
     if output is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Audit not found.",
+            detail="Audit or selected observations not found.",
         )
 
     return StreamingResponse(
@@ -136,22 +168,21 @@ def export_audit_excel(
             "spreadsheetml.sheet"
         ),
         headers={
-            "Content-Disposition": (
-                f'attachment; filename="{filename}"'
-            )
+            "Content-Disposition": f'attachment; filename="{filename}"'
         },
     )
 
 
 # =========================================================
-# PDF EXPORT
+# EXCEL EXPORT PREVIEW
 # =========================================================
 
-@router.get(
-    "/{audit_id}/export/pdf",
-)
-def export_audit_pdf(
+@router.get("/{audit_id}/export/preview")
+def preview_audit_excel(
     audit_id: uuid.UUID,
+    observation_type: str | None = Query(default=None),
+    observation_id: uuid.UUID | None = Query(default=None),
+    selected_observation_ids: list[uuid.UUID] | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -162,9 +193,134 @@ def export_audit_pdf(
         audit_id=audit_id,
     )
 
+    if observation_type is not None:
+        observation_type = observation_type.upper()
+
+        if observation_type not in {"5S", "SAFETY", "GEMBA"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid observation type. Use 5S, SAFETY, or GEMBA.",
+            )
+
+    # Prevent conflicting filter combinations
+    if observation_id is not None and (
+        observation_type is not None
+        or selected_observation_ids is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose either one observation, selected observations, or an observation type.",
+        )
+
+    if (
+        observation_type is not None
+        and selected_observation_ids is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose either an observation type or selected observations.",
+        )
+
+    data = get_export_data(
+        db=db,
+        audit_id=audit_id,
+        observation_type=observation_type,
+        observation_id=observation_id,
+        selected_observation_ids=selected_observation_ids,
+    )
+
+    # No matching observations: return an empty preview.
+    if data is None:
+        return {
+            "total": 0,
+            "preview": [],
+        }
+
+    observations = data["observations"]
+
+    preview = []
+
+    # Return only the first 10 records for preview.
+    for observation in observations[:10]:
+        preview.append({
+            "id": str(observation.id),
+            "observation_number": observation.observation_number,
+            "observation_type": observation.observation_type,
+            "location": observation.location,
+            "severity": getattr(
+                observation.severity,
+                "value",
+                str(observation.severity),
+            ),
+            "description": observation.description,
+            "corrective_action": observation.corrective_action,
+            "target_date": (
+                observation.target_date.isoformat()
+                if observation.target_date
+                else None
+            ),
+            "status": getattr(
+                observation.status,
+                "value",
+                str(observation.status),
+            ),
+            "created_at": (
+                observation.created_at.isoformat()
+                if observation.created_at
+                else None
+            ),
+            "evidence_count": len(
+                data["evidence_by_observation"].get(
+                    observation.id,
+                    [],
+                )
+            ),
+        })
+
+    return {
+        "total": len(observations),
+        "preview": preview,
+    }
+
+
+# =========================================================
+# PDF EXPORT
+# =========================================================
+
+@router.get("/{audit_id}/export/pdf")
+def export_audit_pdf(
+    audit_id: uuid.UUID,
+    observation_type: str | None = Query(default=None),
+    observation_id: uuid.UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    audit_service.get_audit_for_user(
+        db=db,
+        current_user=current_user,
+        audit_id=audit_id,
+    )
+
+    if observation_type is not None:
+        observation_type = observation_type.upper()
+
+        if observation_type not in {"5S", "SAFETY", "GEMBA"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid observation type. Use 5S, SAFETY, or GEMBA.",
+            )
+
+    if observation_type is not None and observation_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose either an observation type or one observation.",
+        )
+
     output, filename = build_pdf_report(
         db=db,
         audit_id=audit_id,
+        observation_type=observation_type,
+        observation_id=observation_id,
     )
 
     if output is None:
@@ -177,9 +333,7 @@ def export_audit_pdf(
         output,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": (
-                f'attachment; filename="{filename}"'
-            )
+            "Content-Disposition": f'attachment; filename="{filename}"'
         },
     )
 

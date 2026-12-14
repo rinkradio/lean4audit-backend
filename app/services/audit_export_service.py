@@ -62,6 +62,9 @@ WHITE = "FFFFFF"
 def get_export_data(
     db: Session,
     audit_id: uuid.UUID,
+    observation_type: str | None = None,
+    observation_id: uuid.UUID | None = None,
+    selected_observation_ids: list[uuid.UUID] | None = None,
 ):
     audit = (
         db.query(Audit)
@@ -76,20 +79,47 @@ def get_export_data(
     if not audit:
         return None
 
-    observations = (
+    observations_query = (
         db.query(Observation)
         .options(
             joinedload(Observation.category),
             joinedload(Observation.creator),
         )
-        .filter(
-            Observation.audit_id == audit.id
-        )
-        .order_by(
-            Observation.created_at.asc()
-        )
-        .all()
+        .filter(Observation.audit_id == audit.id)
     )
+
+    # Filter by one observation
+    if observation_id is not None:
+        observations_query = observations_query.filter(
+            Observation.id == observation_id
+        )
+
+    # Filter by multiple selected observations
+    if selected_observation_ids is not None:
+        if not selected_observation_ids:
+            return None
+
+        observations_query = observations_query.filter(
+            Observation.id.in_(selected_observation_ids)
+        )
+
+    # Filter by observation type
+    if observation_type is not None:
+        observations_query = observations_query.filter(
+            Observation.observation_type == observation_type
+        )
+
+    observations = observations_query.order_by(
+        Observation.created_at.asc()
+    ).all()
+
+    # A requested filter must return matching observations.
+    if (
+        observation_id is not None
+        or selected_observation_ids is not None
+        or observation_type is not None
+    ) and not observations:
+        return None
 
     evidence_by_observation = {}
 
@@ -122,22 +152,21 @@ def get_export_data(
                     getattr(person, "first_name", None),
                     getattr(person, "last_name", None),
                 ]
+
                 full_name = " ".join(
                     part.strip()
                     for part in name_parts
                     if isinstance(part, str) and part.strip()
                 )
 
-            responsible_person_by_id[
-                person.id
-            ] = (
+            responsible_person_by_id[person.id] = (
                 full_name
                 or getattr(person, "email", None)
                 or str(person.id)
             )
 
     if observations:
-        observation_ids = [
+        evidence_observation_ids = [
             observation.id
             for observation in observations
         ]
@@ -146,7 +175,7 @@ def get_export_data(
             db.query(ObservationEvidence)
             .filter(
                 ObservationEvidence.observation_id.in_(
-                    observation_ids
+                    evidence_observation_ids
                 )
             )
             .order_by(
@@ -167,8 +196,6 @@ def get_export_data(
         "evidence_by_observation": evidence_by_observation,
         "responsible_person_by_id": responsible_person_by_id,
     }
-
-
 # =========================================================
 # HELPERS
 # =========================================================
@@ -483,12 +510,17 @@ def _add_excel_audit_type_sheet(
 def build_excel_report(
     db: Session,
     audit_id: uuid.UUID,
+    observation_type: str | None = None,
+    observation_id: uuid.UUID | None = None,
+    selected_observation_ids: list[uuid.UUID] | None = None,
 ):
     data = get_export_data(
         db,
         audit_id,
+        observation_type=observation_type,
+        observation_id=observation_id,
+        selected_observation_ids=selected_observation_ids,
     )
-
     if not data:
         return None, None
 
@@ -1335,6 +1367,8 @@ def build_excel_report(
 
     grouped_observations = _type_observations(observations)
     for audit_type in ("5S", "GEMBA", "SAFETY"):
+        if not grouped_observations[audit_type]:
+            continue
         _add_excel_audit_type_sheet(
             workbook,
             audit,
@@ -1600,9 +1634,16 @@ def build_excel_report(
 
     output.seek(0)
 
+    export_suffix = (
+        f"_Observation_{_safe_filename(observations[0].observation_number)}"
+        if observation_id is not None and observations
+        else f"_{observation_type}_Only"
+        if observation_type
+        else "_Audit_Report_All_Types"
+    )
     filename = (
         f"{_safe_filename(audit.audit_number)}"
-        f"_Audit_Report_All_Types.xlsx"
+        f"{export_suffix}.xlsx"
     )
 
     return output, filename
@@ -1615,10 +1656,14 @@ def build_excel_report(
 def build_pdf_report(
     db: Session,
     audit_id: uuid.UUID,
+    observation_type: str | None = None,
+    observation_id: uuid.UUID | None = None,
 ):
     data = get_export_data(
         db,
         audit_id,
+        observation_type=observation_type,
+        observation_id=observation_id,
     )
 
     if not data:
@@ -2324,10 +2369,14 @@ def build_pdf_report(
         "SAFETY": "SAFETY AUDIT REPORT",
     }
 
-    for type_index, audit_type in enumerate(("5S", "GEMBA", "SAFETY")):
+    rendered_type_count = 0
+    for audit_type in ("5S", "GEMBA", "SAFETY"):
         type_items = grouped_observations[audit_type]
-        if type_index > 0:
+        if not type_items:
+            continue
+        if rendered_type_count > 0:
             story.append(PageBreak())
+        rendered_type_count += 1
 
         story.append(
             Paragraph(
@@ -2532,9 +2581,16 @@ def build_pdf_report(
 
     output.seek(0)
 
+    export_suffix = (
+        f"_Observation_{_safe_filename(observations[0].observation_number)}"
+        if observation_id is not None and observations
+        else f"_{observation_type}_Only"
+        if observation_type
+        else "_Audit_Report_All_Types"
+    )
     filename = (
         f"{_safe_filename(audit.audit_number)}"
-        f"_Audit_Report_All_Types.pdf"
+        f"{export_suffix}.pdf"
     )
 
     return output, filename
